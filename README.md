@@ -109,6 +109,8 @@ ticket_id = ce_api_client.embed_repos(ids=[1234], model="bioptimus/H-optimus-0",
 embeddings = ce_api_client.get_embeddings(ticket_id)
 ```
 
+`mpp` is the resolution, in microns per pixel, at which slides are tiled. It must be equal to or larger than each slide's scanned resolution. Before submitting, `embed_images` and `embed_repos` estimate the job and raise `InvalidImagesError` if any image cannot be processed, so a job does not silently come back only partly done. Use `estimate_images` or `estimate_repos` to see the cost first.
+
 `Client` supports three mutually-exclusive authentication methods:
 
 ```python
