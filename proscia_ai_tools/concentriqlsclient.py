@@ -245,7 +245,11 @@ class ConcentriqLSClient:
         overlay_data (bytes): The overlay data.
         """
         overlay_data.seek(0)
-        response = self.session.put(signed_url, data=overlay_data, headers={"Authorization": None})
+        # The signed URL goes to object storage, not Concentriq: strip every Concentriq credential the session
+        # carries (a None value removes a session header in requests).
+        response = self.session.put(
+            signed_url, data=overlay_data, headers={"Authorization": None, API_KEY_HEADER_NAME: None}
+        )
         response.raise_for_status()
 
     def insert_heatmap_overlay(

@@ -33,6 +33,7 @@ class ImageOutput(BaseModel):
     pad_width: int | None = Field(None, title="Pad Width")
     mpp: float | None = Field(None, title="Mpp")
     embeddings_url: str | None = Field(None, title="Embeddings Url")
+    error_message: str | None = Field(None, title="Error Message")
 
 
 class ThumbnailImageOutput(BaseModel):
@@ -41,6 +42,7 @@ class ThumbnailImageOutput(BaseModel):
     status: str = Field(..., title="Status")  # Assuming 'status' uses a fixed set of string values
     thumb_url: str | None = Field(None, title="Thumbnail Url")
     thumb_mpp: float | None = Field(None, title="Thumbnail Mpp")
+    error_message: str | None = Field(None, title="Error Message")
 
 
 class StatusResponse(BaseModel):
@@ -74,3 +76,48 @@ class ModelInfo(BaseModel):
 
 class ModelsListResponse(BaseModel):
     models: list[ModelInfo] = Field(..., title="Models")
+
+
+class Pagination(BaseModel):
+    total_items: int | None = Field(None, title="Total Items")
+
+
+class ImageEmbeddingsPage(BaseModel):
+    data: list[ImageOutput] = Field(..., title="Data")
+    pagination: Pagination = Field(..., title="Pagination")
+
+
+class StatusSummaryInvalidInput(BaseModel):
+    input: int = Field(..., title="Input")  # noqa: A003
+    reason: str = Field(..., title="Reason")
+
+
+class StatusSummaryExclusionReasons(BaseModel):
+    no_mpp: int = Field(0, title="No Mpp")
+    mpp_too_low: int = Field(0, title="Mpp Too Low")
+
+
+class StatusSummaryExclusions(BaseModel):
+    total: int = Field(..., title="Total")
+    reasons: StatusSummaryExclusionReasons = Field(..., title="Reasons")
+
+
+class StatusSummaryResponse(BaseModel):
+    model: str = Field(..., title="Model")
+    mpp: float = Field(..., title="Mpp")
+    requested_images: int = Field(..., title="Requested Images")
+    eligible_images: int = Field(..., title="Eligible Images")
+    available: int = Field(..., title="Available")
+    in_progress: int = Field(..., title="In Progress")
+    missing: int = Field(..., title="Missing")
+    failed: int = Field(..., title="Failed")
+    invalid_inputs: list[StatusSummaryInvalidInput] = Field(default_factory=list, title="Invalid Inputs")
+    excluded: StatusSummaryExclusions = Field(..., title="Excluded")
+
+
+class JobListItem(BaseModel):
+    ticket_id: str = Field(..., title="Ticket Id")
+    mpp: float = Field(..., title="Mpp")
+    model: str = Field(..., title="Model")
+    number_of_slides: int = Field(..., title="Number Of Slides")
+    status: str = Field(..., title="Status")

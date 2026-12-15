@@ -11,6 +11,9 @@ from requests.models import HTTPError
 from safetensors import safe_open
 
 from proscia_ai_tools.concentriq_embeddings_client.client import ConcentriqEmbeddingsClient
+from proscia_ai_tools.concentriq_embeddings_client.models import EstimationResponse, InvalidImage
+
+DEFAULT_MODEL = "facebook/dinov2-base"
 
 
 class GetException(Exception):
@@ -19,6 +22,30 @@ class GetException(Exception):
     def __init__(self, message):
         self.message = message
         super().__init__(self.message)
+
+
+class InvalidImagesError(ValueError):
+    """Raised before submitting when the service reports that some images would fail.
+
+    The usual cause is an ``mpp`` finer than a slide's scanned resolution (reason ``mpp_too_low``),
+    or a slide with no resolution recorded (``no_mpp``). ``invalid_images`` holds the details.
+    """
+
+    def __init__(self, invalid_images: list[InvalidImage]):
+        self.invalid_images = invalid_images
+        shown = "; ".join(f"image {img.id}: {img.error}" for img in invalid_images[:10])
+        more = f" (and {len(invalid_images) - 10} more)" if len(invalid_images) > 10 else ""
+        super().__init__(
+            f"{len(invalid_images)} image(s) would fail and would still be charged for: {shown}{more}. "
+            "Choose a coarser mpp, drop these images, or pass check=False to submit anyway."
+        )
+
+
+def _report_failed(images: list[dict]) -> None:
+    """Print the images that failed, with the service's reason, so a partly failed job is not silent."""
+    for image in images:
+        if image.get("status") == "failed":
+            print(f"Image {image.get('image_id')} failed: {image.get('error_message') or 'no reason given'}")
 
 
 class ClientWrapper:
@@ -92,8 +119,11 @@ class ClientWrapper:
         def wrapper(self, *args, **kwargs):
             try:
                 return func(self, *args, **kwargs)
-            except HTTPError:
-                if self._auth_method == "basic":
+            except HTTPError as e:
+                # Only an expired or rejected token is worth a fresh login and one retry. Retrying other
+                # errors would, for example, submit a job twice.
+                status_code = getattr(e.response, "status_code", None)
+                if self._auth_method == "basic" and status_code == 401:
                     self._init_client()
                     return func(self, *args, **kwargs)
                 raise
@@ -124,9 +154,13 @@ class ClientWrapper:
         url = f"{self.base_url}/api/v3/auth/token"
         payload = {}
         response = requests.request(
-            "POST", url, auth=HTTPBasicAuth(username=self.email, password=self.password), data=payload
+            "POST", url, auth=HTTPBasicAuth(username=self.email, password=self.password), data=payload, timeout=60
         )
-        self.token = response.json().get("token", None)
+        response.raise_for_status()
+        token = response.json().get("token")
+        if not token:
+            raise ValueError(f"Login to {url} succeeded but returned no token")  # noqa: TRY003
+        self.token = token
 
     @catch_auth_exceptions
     def _submit_job(self, data: dict, thumbnails: bool = False) -> str:
@@ -144,9 +178,10 @@ class ClientWrapper:
         submit_job_response = self.client.submit_job(data, thumbnails=thumbnails)
         return submit_job_response.ticket_id
 
-    def embed_images(self, ids: list[int], mpp: float = 1, model: str = "facebook/dinov2-base") -> str:
+    @catch_auth_exceptions
+    def estimate_images(self, ids: list[int], mpp: float = 1, model: str = DEFAULT_MODEL) -> EstimationResponse:
         """
-        Embeds a list of images.
+        Estimates the credit cost of embedding a list of images, without submitting anything.
 
         Parameters
         ----------
@@ -156,10 +191,56 @@ class ClientWrapper:
 
         Returns
         -------
+        EstimationResponse: The cost, the credits before and after, and any images that would fail.
+        """
+        return self.client.estimate_job_cost({"input_type": "image_ids", "input": ids, "mpp": mpp, "model": model})
+
+    @catch_auth_exceptions
+    def estimate_repos(self, ids: list[int], mpp: float = 1, model: str = DEFAULT_MODEL) -> EstimationResponse:
+        """
+        Estimates the credit cost of embedding every image in a list of repositories, without submitting anything.
+
+        Parameters
+        ----------
+        ids (List[int]): The list of repository IDs.
+        mpp (float, optional): The microns per pixel. Defaults to 1.
+        model (str, optional): The model to use. Defaults to "facebook/dinov2-base".
+
+        Returns
+        -------
+        EstimationResponse: The cost, the credits before and after, and any images that would fail.
+        """
+        return self.client.estimate_job_cost({"input_type": "repository_ids", "input": ids, "mpp": mpp, "model": model})
+
+    def _check_then_submit(self, data: dict, check: bool) -> str:
+        if check:
+            estimate = self.estimate_repos if data["input_type"] == "repository_ids" else self.estimate_images
+            invalid = estimate(data["input"], mpp=data["mpp"], model=data["model"]).invalid_images
+            if invalid:
+                raise InvalidImagesError(invalid)
+        return self._submit_job(data)
+
+    def embed_images(self, ids: list[int], mpp: float = 1, model: str = DEFAULT_MODEL, check: bool = True) -> str:
+        """
+        Embeds a list of images.
+
+        ``mpp`` must be equal to or coarser (larger) than each slide's scanned resolution. With
+        ``check=True`` the job is estimated first, and ``InvalidImagesError`` is raised instead of
+        submitting if any image would fail; failed images are still charged for.
+
+        Parameters
+        ----------
+        ids (List[int]): The list of image IDs.
+        mpp (float, optional): The microns per pixel. Defaults to 1.
+        model (str, optional): The model to use. Defaults to "facebook/dinov2-base".
+        check (bool, optional): Estimate first and refuse to submit if any image would fail. Defaults to True.
+
+        Returns
+        -------
         str: The ticket ID of the submitted job.
         """
         data = {"input_type": "image_ids", "input": ids, "mpp": mpp, "model": model}
-        return self._submit_job(data)
+        return self._check_then_submit(data, check)
 
     def thumbnail_images(self, ids: list[int]) -> str:
         """
@@ -192,7 +273,7 @@ class ClientWrapper:
         return self._submit_job(data, thumbnails=True)
 
     @catch_auth_exceptions
-    def embed_roi(self, image_id: int, regions: list[dict], mpp: float = 1, model: str = "facebook/dinov2-base") -> str:
+    def embed_roi(self, image_id: int, regions: list[dict], mpp: float = 1, model: str = DEFAULT_MODEL) -> str:
         """
         Request embeddings for specific regions of interest of a slide.
 
@@ -221,22 +302,27 @@ class ClientWrapper:
         data = {"image_id": image_id, "regions": regions, "mpp": mpp, "model": model}
         return self.client.roi_selection(data).ticket_id
 
-    def embed_repos(self, ids: list[int], mpp: float = 1, model: str = "facebook/dinov2-base") -> str:
+    def embed_repos(self, ids: list[int], mpp: float = 1, model: str = DEFAULT_MODEL, check: bool = True) -> str:
         """
         Embeds a list of repositories.
+
+        ``mpp`` must be equal to or coarser (larger) than each slide's scanned resolution. With
+        ``check=True`` the job is estimated first, and ``InvalidImagesError`` is raised instead of
+        submitting if any image would fail; failed images are still charged for.
 
         Parameters
         ----------
         ids (List[int]): The list of repository IDs.
         mpp (float, optional): The microns per pixel. Defaults to 1.
         model (str, optional): The model to use. Defaults to "facebook/dinov2-base".
+        check (bool, optional): Estimate first and refuse to submit if any image would fail. Defaults to True.
 
         Returns
         -------
         str: The ticket ID of the submitted job.
         """
         data = {"input_type": "repository_ids", "input": ids, "mpp": mpp, "model": model}
-        return self._submit_job(data)
+        return self._check_then_submit(data, check)
 
     @catch_auth_exceptions
     def job_status(self, ticket_id: str, thumbnails: bool = False) -> dict:
@@ -333,13 +419,16 @@ class ClientWrapper:
         Downloads the embeddings to the cache from the Proscia endpoint.
         Only downloads if the embeddings are not already in the cache.
 
+        The URL is a presigned link that expires one hour after the results were fetched. An expired
+        link raises ``requests.HTTPError``; fetch the results again for a fresh one.
+
         Parameters
         ----------
         embeddings_url (str): The URL of the embeddings file.
 
         Returns
         -------
-        dict: The embeddings.
+        str: The path to the downloaded file.
         """
         if embeddings_url is None:
             return None
@@ -347,6 +436,7 @@ class ClientWrapper:
         path = os.path.join(self.cache_dir, fname)
         if not os.path.exists(path):
             res = requests.get(embeddings_url, timeout=600)
+            res.raise_for_status()  # never cache an S3 error page as if it were the embeddings file
             with open(path, "wb") as f:
                 f.write(res.content)
 
@@ -391,6 +481,7 @@ class ClientWrapper:
         local_path = os.path.join(self.cache_dir, fname)
         if not os.path.exists(local_path):
             res = requests.get(thumbnail_url, timeout=600)
+            res.raise_for_status()  # never cache an S3 error page as if it were the thumbnail
             with open(local_path, "wb") as f:
                 f.write(res.content)
 
@@ -418,6 +509,7 @@ class ClientWrapper:
         load_embeddings: bool = True,
         page_limit: int = 1000,
         polling_interval_seconds: int = 300,
+        timeout_seconds: float | None = None,
     ) -> dict:
         """
         Gets the embeddings for a job.
@@ -429,11 +521,14 @@ class ClientWrapper:
         load_embeddings (bool, optional): Whether to load the embeddings to device. Defaults to True.
         page_limit (int, optional): The number of results to fetch per page. Defaults to 1000.
         polling_interval_seconds (int, optional): The number of seconds to wait between polling for job status. Defaults to 300.
+        timeout_seconds (float, optional): Raise ``TimeoutError`` if the job has not finished after this many
+            seconds. Defaults to waiting indefinitely.
 
         Returns
         -------
-        dict: The embeddings.
+        dict: The embeddings. Failed images are included with their reason in ``error_message``.
         """
+        deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
         while True:
             status = None
             if not os.path.exists(os.path.join(self.cache_dir, f"{ticket_id}.json")):
@@ -445,6 +540,7 @@ class ClientWrapper:
                     load_embeddings=load_embeddings,
                     page_limit=page_limit,
                 )
+                _report_failed(embeddings.get("images", []))
                 return embeddings
             elif status.status == "failed":
                 print(status)
@@ -454,6 +550,8 @@ class ClientWrapper:
                 print(status)
                 return None
             elif status.status in ["queued", "processing"]:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError(f"Job {ticket_id} still {status.status} after {timeout_seconds} seconds")  # noqa: TRY003
                 print(f"Waiting for job {ticket_id} to complete...")
                 print(status)
                 time.sleep(polling_interval_seconds)
@@ -532,6 +630,7 @@ class ClientWrapper:
         load_thumbnails: bool = True,
         page_limit: int = 1000,
         polling_interval_seconds: int = 300,
+        timeout_seconds: float | None = None,
     ):
         """
         Gets the thumbnails for a job.
@@ -543,11 +642,14 @@ class ClientWrapper:
         load_thumbnails (bool, optional): Whether to load the thumbnails to device. Defaults to True.
         page_limit (int, optional): The number of results to fetch per page. Defaults to 1000.
         polling_interval_seconds (int, optional): The number of seconds to wait between polling for job status. Defaults to 300.
+        timeout_seconds (float, optional): Raise ``TimeoutError`` if the job has not finished after this many
+            seconds. Defaults to waiting indefinitely.
 
         Returns
         -------
         dict: The thumbnails.
         """
+        deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
         while True:
             status = None
             if not os.path.exists(os.path.join(self.cache_dir, f"{ticket_id}.json")):
@@ -561,6 +663,7 @@ class ClientWrapper:
                     load_thumbnails=load_thumbnails,
                     page_limit=page_limit,
                 )
+                _report_failed(thumbnails.get("thumbnails", []))
                 return thumbnails
             elif status.status == "failed":
                 print(status)
@@ -570,6 +673,8 @@ class ClientWrapper:
                 print(status)
                 return None
             elif status.status in ["queued", "processing"]:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError(f"Job {ticket_id} still {status.status} after {timeout_seconds} seconds")  # noqa: TRY003
                 print(f"Waiting for job {ticket_id} to complete...")
                 print(status)
                 time.sleep(polling_interval_seconds)
