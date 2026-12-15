@@ -53,15 +53,16 @@ ruff format proscia_ai_tools
 
 ### Authentication Pattern
 
-Both clients use bearer token auth obtained via basic auth to `/api/v3/auth/token`. The `catch_auth_exceptions` decorator automatically refreshes tokens on HTTPError.
+Both clients use bearer token auth obtained via basic auth to `/api/v3/auth/token` (or a JWT or API key passed in). Each has a `catch_auth_exceptions` decorator: `ConcentriqLSClient` refreshes the token on any HTTPError, while `ClientWrapper` re-logs in and retries only on 401, so a failed job submission is never resubmitted.
 
 ### Embeddings Workflow
 
-1. Submit job with image/repository IDs, model tag, and MPP (microns per pixel)
-2. Poll job status until complete
-3. Fetch results (paginated) containing presigned S3 URLs
-4. Download `.safetensors` files to local cache
-5. Load tensors with `safe_open()` to PyTorch device
+1. Estimate the job (`embed_images`/`embed_repos` do this by default and raise `InvalidImagesError` for images that cannot be processed, e.g. an MPP finer than the slide's scan)
+2. Submit job with image/repository IDs, model tag, and MPP (microns per pixel)
+3. Poll job status until it reaches a terminal status (completed, completed with errors, failed, expired)
+4. Fetch results (paginated) containing presigned S3 URLs, valid for one hour
+5. Download `.safetensors` files to local cache
+6. Load tensors with `safe_open()` to PyTorch device
 
 ### Supported Foundation Models
 

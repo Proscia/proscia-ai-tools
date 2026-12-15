@@ -42,7 +42,7 @@ class InvalidImagesError(ValueError):
 
     def __init__(self, invalid_images: list[InvalidImage]):
         self.invalid_images = invalid_images
-        shown = "; ".join(f"image {img.id}: {img.error}" for img in invalid_images[:10])
+        shown = "; ".join(f"image {img.id}: {img.error.rstrip('.')}" for img in invalid_images[:10])
         more = f" (and {len(invalid_images) - 10} more)" if len(invalid_images) > 10 else ""
         reasons = {img.reason for img in invalid_images}
         steps = []
