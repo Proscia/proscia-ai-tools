@@ -20,8 +20,22 @@ from proscia_ai_tools.concentriq_embeddings_client.models import (
 
 API_KEY_HEADER_NAME = "concentriq-api-key"  # pragma: allowlist secret
 
-# Job statuses after which nothing more will happen to the job.
-TERMINAL_JOB_STATUSES = {"completed", "completed with errors", "failed", "expired"}
+# Job statuses, as reported by the status endpoint.
+ACTIVE_JOB_STATUSES = {"queued", "processing"}
+COMPLETED_JOB_STATUSES = {"completed", "completed with errors"}
+# Statuses after which nothing more will happen to the job.
+TERMINAL_JOB_STATUSES = COMPLETED_JOB_STATUSES | {"failed", "expired"}
+
+
+def poll_deadline(timeout: float | None) -> float | None:
+    """Return the monotonic time at which polling should give up, or None to wait indefinitely."""
+    return None if timeout is None else time.monotonic() + timeout
+
+
+def check_poll_deadline(deadline: float | None, ticket: str, status: str, timeout: float | None) -> None:
+    """Raise ``TimeoutError`` if a deadline from ``poll_deadline`` has passed."""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError(f"Job {ticket} still {status} after {timeout} seconds")  # noqa: TRY003
 
 
 def _error_message(data: object) -> str:
@@ -88,9 +102,10 @@ class ConcentriqEmbeddingsClient:
         self.base_url = base_url
         self.api_version = api_version
         self.session = requests.Session()
-        # Rate limiting (429) and gateway errors are retried with backoff. urllib3 does not retry POST by
-        # default, which matters here: credits are taken when a job is submitted, so a retried submit could
-        # charge twice.
+        # GET requests are retried with backoff on rate limiting (429) and gateway errors; when the retries run
+        # out, requests raises ``requests.exceptions.RetryError``. urllib3 never retries POST by default, which
+        # matters here: credits are taken when a job is submitted, so a retried submit could charge twice.
+        # The free POSTs (estimate, status summary) are not retried either.
         retries = Retry(total=5, backoff_factor=1, status_forcelist=[429, 502, 503, 504])
         self.session.mount("http://", HTTPAdapter(max_retries=retries))
         self.session.mount("https://", HTTPAdapter(max_retries=retries))
@@ -128,10 +143,11 @@ class ConcentriqEmbeddingsClient:
         """Method to submit a job to the embeddings service.
         Optionally submit a job to get thumbnails.
 
-        Credits are taken from the tenant's budget when the job is submitted and are not refunded for
-        images that fail. Images the service cannot process (for example, a requested ``mpp`` finer than
-        the slide's scanned resolution) are accepted into the job and marked failed; call
-        ``estimate_job_cost`` first to see them in ``invalid_images``.
+        Credits are taken from the account's balance when the job is submitted. Only images that pass the
+        service's checks are charged for; an image that then fails during processing is not refunded.
+        Images that fail the checks (for example, a requested ``mpp`` finer than the slide's scanned
+        resolution) are recorded in the job as failed, at no cost; call ``estimate_job_cost`` first to see
+        them in ``invalid_images``.
 
         Args:
             data (Dict): The input data
@@ -317,13 +333,12 @@ class ConcentriqEmbeddingsClient:
         Returns:
             JobOutput: The response object. Empty if the job expired (its results were already deleted).
         """
-        deadline = None if timeout is None else time.monotonic() + timeout
+        deadline = poll_deadline(timeout)
         while True:
             status = self.get_job_status(ticket)
             if status.status in TERMINAL_JOB_STATUSES:
                 break
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError(f"Job {ticket} still {status.status} after {timeout} seconds")  # noqa: TRY003
+            check_poll_deadline(deadline, ticket, status.status, timeout)
             time.sleep(check_interval)  # Wait before the next status check
 
         if status.status == "expired":

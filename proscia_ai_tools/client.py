@@ -10,7 +10,13 @@ from requests.auth import HTTPBasicAuth
 from requests.models import HTTPError
 from safetensors import safe_open
 
-from proscia_ai_tools.concentriq_embeddings_client.client import ConcentriqEmbeddingsClient
+from proscia_ai_tools.concentriq_embeddings_client.client import (
+    ACTIVE_JOB_STATUSES,
+    COMPLETED_JOB_STATUSES,
+    ConcentriqEmbeddingsClient,
+    check_poll_deadline,
+    poll_deadline,
+)
 from proscia_ai_tools.concentriq_embeddings_client.models import EstimationResponse, InvalidImage
 
 DEFAULT_MODEL = "facebook/dinov2-base"
@@ -25,19 +31,28 @@ class GetException(Exception):
 
 
 class InvalidImagesError(ValueError):
-    """Raised before submitting when the service reports that some images would fail.
+    """Raised before submitting when the service reports that some images cannot be processed.
 
-    The usual cause is an ``mpp`` finer than a slide's scanned resolution (reason ``mpp_too_low``),
-    or a slide with no resolution recorded (``no_mpp``). ``invalid_images`` holds the details.
+    Reasons: ``mpp_too_low`` (the requested ``mpp`` is finer than the slide's scanned resolution),
+    ``no_mpp`` (the slide has no resolution recorded) and ``unresolved`` (the image does not exist or
+    is not shared with this user). The service would record these images as failed, at no cost, and
+    process the rest; raising here stops a job that would only partly succeed. ``invalid_images``
+    holds the details.
     """
 
     def __init__(self, invalid_images: list[InvalidImage]):
         self.invalid_images = invalid_images
         shown = "; ".join(f"image {img.id}: {img.error}" for img in invalid_images[:10])
         more = f" (and {len(invalid_images) - 10} more)" if len(invalid_images) > 10 else ""
+        reasons = {img.reason for img in invalid_images}
+        steps = []
+        if reasons & {"mpp_too_low", "no_mpp"}:
+            steps.append("choose a coarser mpp or leave out slides with no recorded mpp")
+        if "unresolved" in reasons:
+            steps.append("check that the image IDs exist and are shared with this user")
+        steps.append("or pass check=False to process the other images (these would be recorded as failed)")
         super().__init__(
-            f"{len(invalid_images)} image(s) would fail and would still be charged for: {shown}{more}. "
-            "Choose a coarser mpp, drop these images, or pass check=False to submit anyway."
+            f"{len(invalid_images)} image(s) cannot be processed: {shown}{more}. To continue, {'; '.join(steps)}."
         )
 
 
@@ -179,6 +194,9 @@ class ClientWrapper:
         return submit_job_response.ticket_id
 
     @catch_auth_exceptions
+    def _estimate(self, data: dict) -> EstimationResponse:
+        return self.client.estimate_job_cost(data)
+
     def estimate_images(self, ids: list[int], mpp: float = 1, model: str = DEFAULT_MODEL) -> EstimationResponse:
         """
         Estimates the credit cost of embedding a list of images, without submitting anything.
@@ -193,9 +211,8 @@ class ClientWrapper:
         -------
         EstimationResponse: The cost, the credits before and after, and any images that would fail.
         """
-        return self.client.estimate_job_cost({"input_type": "image_ids", "input": ids, "mpp": mpp, "model": model})
+        return self._estimate({"input_type": "image_ids", "input": ids, "mpp": mpp, "model": model})
 
-    @catch_auth_exceptions
     def estimate_repos(self, ids: list[int], mpp: float = 1, model: str = DEFAULT_MODEL) -> EstimationResponse:
         """
         Estimates the credit cost of embedding every image in a list of repositories, without submitting anything.
@@ -210,12 +227,11 @@ class ClientWrapper:
         -------
         EstimationResponse: The cost, the credits before and after, and any images that would fail.
         """
-        return self.client.estimate_job_cost({"input_type": "repository_ids", "input": ids, "mpp": mpp, "model": model})
+        return self._estimate({"input_type": "repository_ids", "input": ids, "mpp": mpp, "model": model})
 
     def _check_then_submit(self, data: dict, check: bool) -> str:
         if check:
-            estimate = self.estimate_repos if data["input_type"] == "repository_ids" else self.estimate_images
-            invalid = estimate(data["input"], mpp=data["mpp"], model=data["model"]).invalid_images
+            invalid = self._estimate(data).invalid_images
             if invalid:
                 raise InvalidImagesError(invalid)
         return self._submit_job(data)
@@ -226,14 +242,15 @@ class ClientWrapper:
 
         ``mpp`` must be equal to or coarser (larger) than each slide's scanned resolution. With
         ``check=True`` the job is estimated first, and ``InvalidImagesError`` is raised instead of
-        submitting if any image would fail; failed images are still charged for.
+        submitting if any image cannot be processed. Those images would not be charged for, but the
+        job would only partly succeed.
 
         Parameters
         ----------
         ids (List[int]): The list of image IDs.
         mpp (float, optional): The microns per pixel. Defaults to 1.
         model (str, optional): The model to use. Defaults to "facebook/dinov2-base".
-        check (bool, optional): Estimate first and refuse to submit if any image would fail. Defaults to True.
+        check (bool, optional): Estimate first and refuse to submit if any image cannot be processed. Defaults to True.
 
         Returns
         -------
@@ -308,14 +325,15 @@ class ClientWrapper:
 
         ``mpp`` must be equal to or coarser (larger) than each slide's scanned resolution. With
         ``check=True`` the job is estimated first, and ``InvalidImagesError`` is raised instead of
-        submitting if any image would fail; failed images are still charged for.
+        submitting if any image cannot be processed. Those images would not be charged for, but the
+        job would only partly succeed.
 
         Parameters
         ----------
         ids (List[int]): The list of repository IDs.
         mpp (float, optional): The microns per pixel. Defaults to 1.
         model (str, optional): The model to use. Defaults to "facebook/dinov2-base".
-        check (bool, optional): Estimate first and refuse to submit if any image would fail. Defaults to True.
+        check (bool, optional): Estimate first and refuse to submit if any image cannot be processed. Defaults to True.
 
         Returns
         -------
@@ -502,6 +520,15 @@ class ClientWrapper:
         thumbnail = imageio.v2.imread(local_path)
         return thumbnail
 
+    def _report_failed_job(self, ticket_id: str, page_limit: int, thumbnails: bool = False) -> None:
+        """When every image in a job failed, fetch the results anyway so each image's reason is printed."""
+        try:
+            results = self.client.fetch_results(ticket_id, limit=page_limit, thumbnails=thumbnails).model_dump()
+        except requests.RequestException as e:
+            print(f"Could not fetch the failure reasons for job {ticket_id}: {e}")
+            return
+        _report_failed(results.get("thumbnails" if thumbnails else "images") or [])
+
     def get_embeddings(
         self,
         ticket_id: str,
@@ -528,12 +555,12 @@ class ClientWrapper:
         -------
         dict: The embeddings. Failed images are included with their reason in ``error_message``.
         """
-        deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
+        deadline = poll_deadline(timeout_seconds)
         while True:
             status = None
             if not os.path.exists(os.path.join(self.cache_dir, f"{ticket_id}.json")):
                 status = self.job_status(ticket_id)
-            if status is None or status.status in ["completed", "completed with errors"]:
+            if status is None or status.status in COMPLETED_JOB_STATUSES:
                 embeddings = self.load_results(
                     ticket_id=ticket_id,
                     download_embeddings=download_embeddings,
@@ -544,14 +571,14 @@ class ClientWrapper:
                 return embeddings
             elif status.status == "failed":
                 print(status)
+                self._report_failed_job(ticket_id, page_limit)
                 return None
             elif status.status == "expired":
                 print(f"Job {ticket_id} expired before completion.")
                 print(status)
                 return None
-            elif status.status in ["queued", "processing"]:
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise TimeoutError(f"Job {ticket_id} still {status.status} after {timeout_seconds} seconds")  # noqa: TRY003
+            elif status.status in ACTIVE_JOB_STATUSES:
+                check_poll_deadline(deadline, ticket_id, status.status, timeout_seconds)
                 print(f"Waiting for job {ticket_id} to complete...")
                 print(status)
                 time.sleep(polling_interval_seconds)
@@ -649,12 +676,12 @@ class ClientWrapper:
         -------
         dict: The thumbnails.
         """
-        deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
+        deadline = poll_deadline(timeout_seconds)
         while True:
             status = None
             if not os.path.exists(os.path.join(self.cache_dir, f"{ticket_id}.json")):
                 status = self.job_status(ticket_id, thumbnails=True)
-            if status is None or status.status in ["completed", "completed with errors"]:
+            if status is None or status.status in COMPLETED_JOB_STATUSES:
                 if status is not None:
                     print(status)
                 thumbnails = self.load_thumbnail_results(
@@ -667,14 +694,14 @@ class ClientWrapper:
                 return thumbnails
             elif status.status == "failed":
                 print(status)
+                self._report_failed_job(ticket_id, page_limit, thumbnails=True)
                 return None
             elif status.status == "expired":
                 print(f"Job {ticket_id} expired before completion.")
                 print(status)
                 return None
-            elif status.status in ["queued", "processing"]:
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise TimeoutError(f"Job {ticket_id} still {status.status} after {timeout_seconds} seconds")  # noqa: TRY003
+            elif status.status in ACTIVE_JOB_STATUSES:
+                check_poll_deadline(deadline, ticket_id, status.status, timeout_seconds)
                 print(f"Waiting for job {ticket_id} to complete...")
                 print(status)
                 time.sleep(polling_interval_seconds)

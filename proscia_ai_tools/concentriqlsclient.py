@@ -248,7 +248,9 @@ class ConcentriqLSClient:
         # The signed URL goes to object storage, not Concentriq: strip every Concentriq credential the session
         # carries (a None value removes a session header in requests).
         response = self.session.put(
-            signed_url, data=overlay_data, headers={"Authorization": None, API_KEY_HEADER_NAME: None}
+            signed_url,
+            data=overlay_data,
+            headers={"Authorization": None, API_KEY_HEADER_NAME: None},  # type: ignore[dict-item]
         )
         response.raise_for_status()
 

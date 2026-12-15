@@ -1,5 +1,5 @@
-"""Behaviour against the Concentriq Embeddings API v3 contract: error bodies, 409, terminal statuses,
-retries, mpp pre-checks, download failures and the endpoints added for v3."""
+"""Behaviour against the Concentriq Embeddings API contract: error bodies, 409, terminal statuses,
+retries, mpp pre-checks, download failures, and the status-summary, embeddings and list_jobs endpoints."""
 
 import json
 import os
@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
-from requests.models import Response
+from test_client import mock_response
 
 from proscia_ai_tools.client import ClientWrapper, InvalidImagesError
 from proscia_ai_tools.concentriq_embeddings_client.client import (
@@ -23,10 +23,8 @@ BASE_URL = "https://concentriq-ls.com"
 
 
 def response(status_code=200, body=None):
-    resp = Response()
-    resp.status_code = status_code
-    resp._content = json.dumps(body).encode() if body is not None else b""
-    return resp
+    """``mock_response`` from test_client, taking a Python body instead of a JSON string."""
+    return mock_response(status_code, json.dumps(body) if body is not None else "")
 
 
 @pytest.fixture
@@ -166,8 +164,24 @@ def test_embed_images_refuses_when_images_would_fail(mock_post, wrapper):
     with pytest.raises(InvalidImagesError, match="image 7") as err:
         wrapper.embed_images([7], mpp=0.25)
     assert err.value.invalid_images[0].reason == "mpp_too_low"
+    assert "coarser mpp" in str(err.value)
+    assert "charged" not in str(err.value)
     assert mock_post.call_count == 1  # estimate only; nothing submitted
     assert mock_post.call_args[0][0].endswith("/estimate-job/")
+
+
+@patch("requests.Session.post")
+def test_unresolved_images_get_access_advice_not_mpp_advice(mock_post, wrapper):
+    mock_post.return_value = response(
+        body={
+            **ESTIMATE_OK,
+            "invalid_images": [{"id": 8, "error": "Image not found or not accessible.", "reason": "unresolved"}],
+        }
+    )
+    with pytest.raises(InvalidImagesError) as err:
+        wrapper.embed_images([8], mpp=0.5)
+    assert "shared with this user" in str(err.value)
+    assert "coarser mpp" not in str(err.value)
 
 
 @patch("requests.Session.post")
@@ -229,13 +243,22 @@ def test_expired_download_link_is_not_cached(mock_get, wrapper):
     assert not os.path.exists(os.path.join(wrapper.cache_dir, "t_1.safetensors"))
 
 
-@patch("proscia_ai_tools.client.time")
+@patch("proscia_ai_tools.concentriq_embeddings_client.client.time")
 @patch("requests.Session.get")
 def test_get_embeddings_timeout(mock_get, mock_time, wrapper):
     mock_get.return_value = response(body={"status": "processing"})
     mock_time.monotonic.side_effect = [0, 100]
     with pytest.raises(TimeoutError):
         wrapper.get_embeddings("t", timeout_seconds=50)
+
+
+@patch("requests.Session.get")
+def test_fully_failed_job_prints_each_reason(mock_get, wrapper, capsys):
+    failed = {"image_id": 4, "status": "failed", "error_message": "Corrupted WSI file"}
+    mock_get.side_effect = [response(body={"status": "failed"}), response(body={"images": [failed]})]
+    assert wrapper.get_embeddings("t") is None
+    assert "Image 4 failed: Corrupted WSI file" in capsys.readouterr().out
+    assert "/results/t/" in mock_get.call_args[0][0]
 
 
 @patch("requests.Session.put")

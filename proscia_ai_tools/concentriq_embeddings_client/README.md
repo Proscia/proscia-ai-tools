@@ -18,11 +18,11 @@ This is a low-level Python client for the Concentriq Embeddings service. It maps
 ## Things to know
 
 - **mpp is required.** It is the resolution, in microns per pixel, at which patches are cut. It must be equal to or larger than each slide's scanned resolution: asking for 0.25 on a slide scanned at 0.5 fails that image (reason `mpp_too_low`). Run `estimate_job_cost` first and check `invalid_images`.
-- **Failed images are charged.** Credits are taken when the job is submitted, including for images that later fail. A failed image's reason is in `error_message`.
+- **What is charged.** Credits are taken when the job is submitted, for the images that pass the service's checks. Images that fail those checks (`mpp_too_low`, `no_mpp`, or `unresolved` when an image does not exist or is not shared with you) are recorded as failed at no cost. An image that fails later, during processing, is not refunded. A failed image's reason is in `error_message`.
 - **Reuse is free.** Submitting an image again with the same model and mpp reuses the stored embeddings at no cost.
 - **Download links expire.** Each `embeddings_url` is a presigned link that lasts one hour. Call `fetch_results` again for fresh links.
 - **Results are kept for a limited time.** By default the service deletes results 7 days after they were produced. After that the job reports `expired`.
-- **Rate limits.** The client retries HTTP 429 and gateway errors with backoff. It never retries a submit, so a job is not charged twice.
+- **Rate limits.** GET requests are retried with backoff on HTTP 429 and gateway errors; when the retries run out you get `requests.exceptions.RetryError`. POST requests are never retried, so a submit cannot be charged twice. That includes the free estimate and status-summary calls, which surface a 429 as `DetailedHTTPError`.
 
 ## Example
 
